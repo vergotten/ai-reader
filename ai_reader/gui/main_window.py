@@ -57,6 +57,7 @@ from .. import __version__, gpu_limit
 from ..ambient import music_dir
 from ..audio import BITRATES, FORMATS
 from ..books import FILE_FILTER, Book, load_book
+from ..books.model import Chapter
 from ..installer import PACKAGES, install
 from ..pipeline import (
     Cancelled,
@@ -194,11 +195,17 @@ class MainWindow(QMainWindow):
         self.chapter_title.setFont(title_font)
         self.chapter_title.setWordWrap(True)
         self.editor = QPlainTextEdit()
-        self.editor.setPlaceholderText("Текст главы появится здесь. Его можно править перед озвучкой.")
+        self.editor.setPlaceholderText(
+            "Откройте книгу — или вставьте сюда любой текст (Ctrl+V) и нажмите «Читать» (F5).\n"
+            "Текст можно править перед озвучкой."
+        )
         editor_font = QFont("Georgia")
         editor_font.setPointSize(12)
         self.editor.setFont(editor_font)
         self.editor.textChanged.connect(self._update_stats)
+        # «Читать» works on text pasted without a book; «Выделенный текст — в файл» needs a selection
+        self.editor.textChanged.connect(self._on_editor_changed)
+        self.editor.selectionChanged.connect(self._on_editor_changed)
         self.stats_label = QLabel("")
         tools = QHBoxLayout()
         self.stress_button = QPushButton("Расставить ударения")
@@ -687,6 +694,15 @@ class MainWindow(QMainWindow):
         open_path_action.setToolTip("Вставьте путь к книге, в том числе путь Windows вида D:\\Книги\\книга.fb2")
         open_path_action.triggered.connect(self.open_book_by_path)
         file_menu.addAction(open_path_action)
+        paste_action = QAction("Вставить текст и читать", self)
+        paste_action.setShortcut(QKeySequence("Ctrl+Shift+V"))
+        paste_action.setToolTip("Читает вслух текст из буфера обмена: скопируйте любой текст (Ctrl+C) и нажмите это")
+        paste_action.triggered.connect(self.paste_and_read)
+        file_menu.addAction(paste_action)
+        new_action = QAction("Новый текст…", self)
+        new_action.setShortcut(QKeySequence.StandardKey.New)
+        new_action.triggered.connect(lambda: self.new_text())
+        file_menu.addAction(new_action)
         file_menu.addSeparator()
         quit_action = QAction("Выход", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -996,6 +1012,49 @@ class MainWindow(QMainWindow):
         QApplication.restoreOverrideCursor()
 
         self.settings.setValue("last_dir", str(path.parent))
+        self._show_book(book)
+        self.settings.setValue("last_book", str(path))
+        chapter, block = self._saved_position(path)
+        self.chapter_list.setCurrentRow(chapter if 0 <= chapter < len(book.chapters) else 0)
+        if chapter > 0 or block > 0:
+            target = self.editor.document().findBlockByNumber(block)
+            if target.isValid():
+                self.editor.setTextCursor(QTextCursor(target))
+                self.editor.centerCursor()
+            self._log(f"Открыто там, где вы остановились: «{book.chapters[self.current_index].title}».")
+        self._log(f"Открыта книга: {path.name} — {len(book.chapters)} глав")
+        self._update_controls()
+        self._stress_book()
+
+    def new_text(self, text: str = "", read: bool = False) -> None:
+        """A blank page for any text: paste it and press «Читать». Nothing is saved to disk."""
+        if self._busy:
+            QMessageBox.information(self, "AI Reader", "Сначала остановите чтение или экспорт.")
+            return
+        self._show_book(Book(title="Свой текст", chapters=[Chapter(title="Текст", text=text.strip())]))
+        self.chapter_list.setCurrentRow(0)
+        self.editor.setFocus()
+        self._update_controls()
+        if not text.strip():
+            self._log("Новый текст: вставьте его в поле (Ctrl+V) и нажмите «Читать» (F5).")
+            return
+        self._log(f"Вставлен текст: {len(text.strip()):,} знаков.".replace(",", " "))
+        if read:
+            self.toggle_reading()
+
+    def paste_and_read(self) -> None:
+        text = QApplication.clipboard().text()
+        if not text.strip():
+            QMessageBox.information(self, "AI Reader", "В буфере обмена нет текста. Скопируйте текст (Ctrl+C) и повторите.")
+            return
+        self.new_text(text, read=True)
+
+    def _on_editor_changed(self) -> None:
+        if hasattr(self, "export_button"):  # not while the window is being built
+            self._update_controls()
+
+    def _show_book(self, book: Book) -> None:
+        self.book_stresser.cancel()
         self.book = book
         self.current_index = -1
         if book.language:
@@ -1018,18 +1077,6 @@ class MainWindow(QMainWindow):
             item.setToolTip(f"{ch.title}\n{len(ch.text):,} знаков".replace(",", " "))
             self.chapter_list.addItem(item)
         self.chapter_list.blockSignals(False)
-        self.settings.setValue("last_book", str(path))
-        chapter, block = self._saved_position(path)
-        self.chapter_list.setCurrentRow(chapter if 0 <= chapter < len(book.chapters) else 0)
-        if chapter > 0 or block > 0:
-            target = self.editor.document().findBlockByNumber(block)
-            if target.isValid():
-                self.editor.setTextCursor(QTextCursor(target))
-                self.editor.centerCursor()
-            self._log(f"Открыто там, где вы остановились: «{book.chapters[self.current_index].title}».")
-        self._log(f"Открыта книга: {path.name} — {len(book.chapters)} глав")
-        self._update_controls()
-        self._stress_book()
 
     def open_last_book(self) -> None:
         """At start: the book that was open last time, at the place where reading stopped (also after a crash)."""
@@ -1385,8 +1432,17 @@ class MainWindow(QMainWindow):
                   self.music_check):
             w.setEnabled(not busy)
         self.export_button.setEnabled(has_book and not busy)
+        # a fragment selected in the text: only it goes to the file; nothing selected: the checked chapters
+        if self._busy != "read" and self.editor.textCursor().hasSelection():
+            self.export_button.setText("Экспортировать выделенный фрагмент")
+            self.export_button.setToolTip("Сохранится только выделенный текст, одним файлом. "
+                                          "Щёлкните в тексте, чтобы снять выделение и экспортировать главы.")
+        else:
+            self.export_button.setText("Экспортировать отмеченные главы")
+            self.export_button.setToolTip("Чтобы сохранить только кусок текста, выделите его мышью.")
         self.cancel_button.setEnabled(self._busy in ("export", "load", "stress", "install"))
-        self.read_button.setEnabled(has_book and self._busy in (None, "read"))
+        has_text = has_book or bool(self.editor.toPlainText().strip())
+        self.read_button.setEnabled(has_text and self._busy in (None, "read"))
         self.stop_button.setEnabled(self._busy == "read")
         self.editor.setReadOnly(busy)
         for w in (self.stress_button, self.unstress_button, self.to_dict_button):
@@ -1444,7 +1500,11 @@ class MainWindow(QMainWindow):
                 self._reader.pause()
             self._update_controls()
             return
-        if self._busy or not self.book:
+        if self._busy:
+            return
+        if not self.book:
+            if self.editor.toPlainText().strip():  # text pasted straight into the empty window
+                self.new_text(self.editor.toPlainText(), read=True)
             return
         engine = self._engine()
         if not self._ready_to_synthesize(engine):
@@ -1552,6 +1612,9 @@ class MainWindow(QMainWindow):
     def start_export(self) -> None:
         if self._busy or not self.book:
             return
+        if self.editor.textCursor().hasSelection():
+            self.export_selection()
+            return
         indices = self._checked_chapters()
         if not indices:
             QMessageBox.information(self, "Экспорт", "Отметьте хотя бы одну главу.")
@@ -1559,20 +1622,52 @@ class MainWindow(QMainWindow):
         engine = self._engine()
         if not self._ready_to_synthesize(engine):
             return
-        out_dir = Path(self.out_edit.text().strip() or Path.home() / "Music" / "AI Reader")
         self._commit_editor()
-
-        job = ExportJob(
+        self._export(ExportJob(
             book=self.book,
             chapter_indices=indices,
-            out_dir=out_dir,
+            out_dir=self._out_dir(),
             fmt=self.format_combo.currentData(),
             bitrate=self.bitrate_combo.currentData(),
             single_file=self.single_radio.isChecked(),
             read_titles=self.titles_check.isChecked(),
             skip_existing=self.skip_check.isChecked(),
             melody=self.melody_check.isChecked(),
-        )
+        ), engine)
+
+    def export_selection(self) -> None:
+        """Only the text selected in the editor, as one file named after its first words."""
+        cursor = self.editor.textCursor()
+        if self._busy or not self.book or not cursor.hasSelection():
+            return
+        engine = self._engine()
+        if not self._ready_to_synthesize(engine):
+            return
+        # QTextCursor marks paragraph breaks with U+2029
+        text = cursor.selectedText().replace(" ", "\n\n").strip()
+        if not text:
+            return
+        words = " ".join(text.split()[:6]).strip(".,;:!?«»\"'()—–-+")
+        title = f"{self.book.title} — {words}…" if self.book.path else f"{words}…"
+        fragment = Book(title=title, author=self.book.author, language=self.book.language,
+                        chapters=[Chapter(title=title, text=text)])
+        self._export(ExportJob(
+            book=fragment,
+            chapter_indices=[0],
+            out_dir=self._out_dir(),
+            fmt=self.format_combo.currentData(),
+            bitrate=self.bitrate_combo.currentData(),
+            single_file=True,
+            read_titles=False,
+            skip_existing=False,
+            melody=False,
+        ), engine)
+
+    def _out_dir(self) -> Path:
+        return Path(self.out_edit.text().strip() or Path.home() / "Music" / "AI Reader")
+
+    def _export(self, job: ExportJob, engine) -> None:
+        indices, out_dir = job.chapter_indices, job.out_dir
         settings = self._synth_settings()
         device = self.device_combo.currentData()
         self.progress.setValue(0)
