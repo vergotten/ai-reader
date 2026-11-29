@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import gpu_limit
 from ..voices.audio_io import AUDIO_FILTER, collect_audio
 from ..voices.library import Voice, VoiceLibrary
 from ..voices.runner import PrepareProcess, TrainProcess, TrainSettings, TrainStatus
@@ -773,6 +774,29 @@ class VoicesDialog(QDialog):
             f"на GTX 10xx в несколько раз дольше.{disk}"
         )
 
+    def _offer_power_limit(self) -> None:
+        """Training is the heaviest load there is: power peaks of a full card switch off PCs with a weak power
+        supply, and the pauses of the load limit do not cut them. Offer the driver's power limit once per setting."""
+        percent = gpu_limit.limit()
+        limits = gpu_limit.power_limits()
+        if percent >= 100 or limits is None:
+            return
+        current, default, minimum = limits
+        target = gpu_limit.power_target(percent, default, minimum)
+        if current <= target + 1 or self.settings.value("train/power_asked") == f"{percent}":
+            return
+        self.settings.setValue("train/power_asked", f"{percent}")
+        answer = QMessageBox.question(
+            self, "Мощность видеокарты",
+            f"Сейчас видеокарта может брать до {current:.0f} Вт. При обучении она работает на пределе, и если "
+            "компьютер выключается сам — это пики мощности, которые не выдерживает блок питания.\n\n"
+            f"Ограничить мощность до {target} Вт (нагрузка {percent} %, меню Вид → Нагрузка на видеокарту)? "
+            "Обучение будет медленнее, зато без выключений. Windows спросит разрешение администратора; "
+            "ограничение сохранится после перезагрузки, 100 % в том меню вернёт как было.",
+        )
+        if answer == QMessageBox.StandardButton.Yes and gpu_limit.apply_power_limit(percent):
+            self._log(f"Мощность видеокарты ограничена до {target} Вт.")
+
     def _start_training(self) -> None:
         v = self.voice
         if not v or self.busy:
@@ -796,6 +820,7 @@ class VoicesDialog(QDialog):
                 f"Голос и без обучения работает как клон — выберите «★ {v.name}» в движке F5-TTS.",
             )
             return
+        self._offer_power_limit()
         if shutil.disk_usage(v.dir).free < 8 * 1024**3 and not (v.train_dir / "ckpts").exists():
             QMessageBox.warning(self, "Мало места", f"На диске с папкой голосов меньше 8 ГБ свободно:\n{v.dir}")
             return

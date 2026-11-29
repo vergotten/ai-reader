@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..gpu_limit import idle as gpu_limit_idle
+from ..gpu_limit import throttle
 from ..paths import download_note, models_dir
 from ..stress import stresser
 from ..voices.dataset import ASR_MODEL
@@ -53,6 +55,18 @@ def convert_checkpoint(source: Path, target: Path) -> None:
     tmp = target.with_suffix(".tmp")
     save_file(weights, str(tmp))
     os.replace(tmp, target)
+
+
+def _local_vocos() -> dict:
+    """Vocos from the local cache when it is there (the installer ships it): no network request at start."""
+    from huggingface_hub import snapshot_download
+
+    from ..fetch_models import VOCOS_REPO
+
+    try:
+        return {"is_local": True, "local_path": snapshot_download(VOCOS_REPO, local_files_only=True)}
+    except Exception:  # noqa: BLE001 — not cached yet: load_vocoder downloads it
+        return {}
 
 
 class F5Engine(TTSEngine):
@@ -124,7 +138,7 @@ class F5Engine(TTSEngine):
             from f5_tts.infer import utils_infer
         self._infer = utils_infer
         log("F5-TTS: загрузка вокодера Vocos…")
-        self._vocoder = utils_infer.load_vocoder("vocos", device=device)
+        self._vocoder = utils_infer.load_vocoder("vocos", device=device, **_local_vocos())
         stresser.load(log)
 
     def _unload(self) -> None:
@@ -159,6 +173,7 @@ class F5Engine(TTSEngine):
             if own_ckpt:
                 log(f"F5-TTS: дообученный голос {own_ckpt}")
             self._model = self._infer.load_model(DiT, self.MODEL_CFG, ckpt_path, vocab_file=vocab_path, device=self.device)
+            throttle(self._model.transformer)  # one forward of the transformer = one sampling step
             self._model_id = key
 
     def forget_voices(self) -> None:
@@ -227,6 +242,7 @@ class F5Engine(TTSEngine):
         return text
 
     def _synthesize(self, text, voice, speed, language, speaker_wav, speaker_text, style) -> np.ndarray:
+        gpu_limit_idle()  # a pause before this chunk (the user stopped reading) is not GPU work
         if voice.startswith(LIB_PREFIX):
             v = VoiceLibrary().get(voice)
             if v is None or not v.ref_path:

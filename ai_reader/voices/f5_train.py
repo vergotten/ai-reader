@@ -45,7 +45,7 @@ def parse_args(argv=None):
     p.add_argument("--batch-frames", type=int, default=3200, help="кадров мел-спектра на батч (3200 ≈ 34 с аудио)")
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--bnb", action="store_true", help="8-битный Adam (bitsandbytes): меньше видеопамяти")
-    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--workers", type=int, default=0, help="0 — данные готовятся в этом же процессе")
     p.add_argument("--export-only", action="store_true", help="только сохранить голос из последней контрольной точки")
     p.add_argument("--debug-tiny", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -98,6 +98,20 @@ def build_dataset(voice):
     return CustomDataset(hf, durations=data["duration"], **MEL_KWARGS), clips
 
 
+def load_batches_in_process() -> None:
+    """Worker processes hand batches over through Windows file mappings. When the page file is full, a worker
+    fails to share a batch (error 1455), the training process never gets it, and waits forever without an error.
+    Preparing a batch takes milliseconds next to a training step, so the training process can do it itself."""
+    import f5_tts.model.trainer as f5_trainer
+    from torch.utils.data import DataLoader
+
+    def loader(*args, **kwargs):
+        kwargs.update(num_workers=0, persistent_workers=False)
+        return DataLoader(*args, **kwargs)
+
+    f5_trainer.DataLoader = loader
+
+
 def export_model(voice, ckpt_dir: Path) -> bool:
     import torch
 
@@ -127,6 +141,7 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+    from ai_reader.gpu_limit import throttle
     from ai_reader.paths import use_models_dir
     from ai_reader.voices.library import Voice
 
@@ -171,7 +186,8 @@ def main(argv=None) -> int:
     batches = max(1, math.ceil(total_frames / args.batch_frames))
     updates = math.ceil(batches / args.grad_accum) * args.epochs
     warmup = max(10, min(int(updates * 0.05), 1000))
-    save_every = max(20, updates // 20)
+    # often: a PC that switches off mid-training loses at most a few minutes (a checkpoint is ~5 GB, ~15 s to write)
+    save_every = max(20, min(100, updates // 20))
     resumed = (ckpt_dir / "model_last.pt").exists()
     say("status", f"Данные: {len(clips)} фрагментов, {seconds / 60:.1f} мин речи; базовая модель {args.base}.")
     say("status", f"План: {args.epochs} эпох × {batches} батчей = {updates} шагов; батч {args.batch_frames} кадров, "
@@ -193,6 +209,7 @@ def main(argv=None) -> int:
         mel_spec_kwargs=MEL_KWARGS,
         vocab_char_map=vocab_char_map,
     )
+    throttle(model, on_gpu=torch.cuda.is_available())  # one forward = one training step (with its backward)
     trainer = Trainer(
         model,
         args.epochs,
@@ -215,6 +232,8 @@ def main(argv=None) -> int:
     say("status", "Обучение началось. Первые шаги идут медленнее, дальше скорость выравнивается.")
     try:
         # saves model_last.pt every save_every steps and at the end
+        if args.workers <= 0:
+            load_batches_in_process()
         trainer.train(dataset, num_workers=max(1, args.workers), resumable_with_seed=666)
     except torch.cuda.OutOfMemoryError:
         # the window lowers the batch and starts again; training continues from the last checkpoint

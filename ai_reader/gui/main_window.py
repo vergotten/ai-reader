@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import threading
@@ -52,7 +53,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import __version__, gpu_limit
 from ..ambient import music_dir
 from ..audio import BITRATES, FORMATS
 from ..books import FILE_FILTER, Book, load_book
@@ -726,6 +727,24 @@ class MainWindow(QMainWindow):
         smaller.setShortcut(QKeySequence("Ctrl+-"))
         smaller.triggered.connect(lambda: self._zoom_editor(-1))
         view_menu.addActions([font_action, larger, smaller])
+        gpu_menu = view_menu.addMenu("Нагрузка на видеокарту")
+        gpu_menu.setToolTipsVisible(True)
+        gpu_group = QActionGroup(self)
+        self._gpu_actions = {}
+        for percent in gpu_limit.CHOICES:
+            label = f"{percent} %" + (" — без ограничения" if percent == 100 else "")
+            if percent == gpu_limit.DEFAULT:
+                label += " (по умолчанию)"
+            action = QAction(label, self, checkable=True)
+            action.setToolTip(
+                "После каждого шага нейросети видеокарта немного отдыхает, а у карт NVIDIA ещё и ограничивается "
+                "мощность (Windows спросит разрешение). Если компьютер выключается при озвучке или обучении — "
+                "выберите меньше. Работа идёт медленнее."
+            )
+            action.triggered.connect(lambda _checked, p=percent: self._set_gpu_limit(p))
+            gpu_group.addAction(action)
+            gpu_menu.addAction(action)
+            self._gpu_actions[percent] = action
         self.tray_action = QAction("При закрытии сворачивать в трей", self, checkable=True)
         self.tray_action.setToolTip("Окно прячется в значок возле часов, экспорт и чтение продолжаются")
         view_menu.addAction(self.tray_action)
@@ -800,6 +819,18 @@ class MainWindow(QMainWindow):
                 s.remove(f"voice/f5/{language}")
         s.setValue("settings_version", SETTINGS_VERSION)
 
+    def _set_gpu_limit(self, percent: int) -> None:
+        gpu_limit.set_limit(percent)  # also reaches the training and preparation processes started from now on
+        self._gpu_actions[percent].setChecked(True)
+        self.settings.setValue("gpu_load", percent)
+        self._log(f"Нагрузка на видеокарту: не больше {percent} %.")
+        watts = gpu_limit.apply_power_limit(percent)
+        if watts is not None:
+            self._log(
+                f"Мощность видеокарты: {watts} Вт — так она не даёт пиков, от которых может выключаться компьютер "
+                "(Windows спросит разрешение; держится и после перезагрузки, 100 % возвращает как было)."
+            )
+
     def _default_engine(self) -> str:
         """F5-TTS (the best quality; reads as the shipped Вован) whenever there is an NVIDIA card for it.
         Silero only without one, or without the F5-TTS packages (lite build): F5-TTS on a CPU is far too slow."""
@@ -817,6 +848,8 @@ class MainWindow(QMainWindow):
         if state is not None:
             self.vsplit.restoreState(state)
         self.log_action.setChecked(s.value("window/log", True, type=bool))
+        gpu_limit.set_limit(int(s.value("gpu_load", gpu_limit.DEFAULT)))
+        self._gpu_actions.get(gpu_limit.limit(), self._gpu_actions[gpu_limit.DEFAULT]).setChecked(True)
         self._select_data(self.engine_combo, s.value("engine", self._default_engine()))
         self._select_data(self.language_combo, s.value("language", "ru"))
         self._select_data(self.device_combo, s.value("device", "auto"))
@@ -985,10 +1018,39 @@ class MainWindow(QMainWindow):
             item.setToolTip(f"{ch.title}\n{len(ch.text):,} знаков".replace(",", " "))
             self.chapter_list.addItem(item)
         self.chapter_list.blockSignals(False)
-        self.chapter_list.setCurrentRow(0)
+        self.settings.setValue("last_book", str(path))
+        chapter, block = self._saved_position(path)
+        self.chapter_list.setCurrentRow(chapter if 0 <= chapter < len(book.chapters) else 0)
+        if chapter > 0 or block > 0:
+            target = self.editor.document().findBlockByNumber(block)
+            if target.isValid():
+                self.editor.setTextCursor(QTextCursor(target))
+                self.editor.centerCursor()
+            self._log(f"Открыто там, где вы остановились: «{book.chapters[self.current_index].title}».")
         self._log(f"Открыта книга: {path.name} — {len(book.chapters)} глав")
         self._update_controls()
         self._stress_book()
+
+    def open_last_book(self) -> None:
+        """At start: the book that was open last time, at the place where reading stopped (also after a crash)."""
+        last = self.settings.value("last_book")
+        if last and Path(last).is_file():
+            self.open_book(last)
+
+    def _position_key(self, path: Path) -> str:
+        return "reading/" + hashlib.sha1(str(path).lower().encode("utf-8")).hexdigest()[:16]
+
+    def _saved_position(self, path: Path) -> tuple[int, int]:
+        key = self._position_key(path)
+        return int(self.settings.value(f"{key}/chapter", 0)), int(self.settings.value(f"{key}/block", 0))
+
+    def _remember_position(self) -> None:
+        """Chapter and paragraph (not a character offset: stress marks change offsets) under the cursor."""
+        if self.book is None or self.book.path is None or self.current_index < 0:
+            return
+        key = self._position_key(Path(self.book.path))
+        self.settings.setValue(f"{key}/chapter", self.current_index)
+        self.settings.setValue(f"{key}/block", self.editor.textCursor().blockNumber())
 
     # ------------------------------------------------------------------ stress marks for the whole book
 
@@ -1072,6 +1134,7 @@ class MainWindow(QMainWindow):
         self.editor.setExtraSelections([])
         self.editor.moveCursor(QTextCursor.MoveOperation.Start)
         self._update_stats()
+        self._remember_position()
 
     def _update_stats(self) -> None:
         n = len(self.editor.toPlainText()) if self.book else 0
@@ -1448,6 +1511,7 @@ class MainWindow(QMainWindow):
         caret.setPosition(start)
         self.editor.setTextCursor(caret)  # so "Читать" resumes from here after a stop
         self.editor.centerCursor()
+        self._remember_position()  # and after a restart or a crash, too
         self._update_controls()
 
     # ------------------------------------------------------------------ optional packages

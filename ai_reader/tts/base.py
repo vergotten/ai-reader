@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..loading import MODEL_LOADING
+
 Log = Callable[[str], None]
 
 
@@ -116,7 +118,7 @@ class TTSEngine(ABC):
         """Return mono float32 audio at self.sample_rate."""
 
     def load(self, device: str, log: Log) -> None:
-        with self._lock:
+        with MODEL_LOADING, self._lock:
             self._load(device, log)
             self.loaded = True
             self.device = device

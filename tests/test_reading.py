@@ -110,3 +110,61 @@ def test_single_file_export_with_chapter_marks(tmp_path):
     assert 3 * 24000 < len(melody) < 7 * 24000 and abs(melody).max() <= 0.31
     assert (chapter_melody(24000) == melody).all()  # the same tune before every chapter
     assert any(line.startswith("Настроение текста") for line in logs)
+
+
+def _resume_book():
+    paragraphs = [f"Абзац номер {i}. Здесь идёт обычный текст главы." for i in range(1, 7)]
+    return Book(title="Книга", chapters=[Chapter(f"Глава {n}", "\n\n".join(paragraphs)) for n in (1, 2, 3)])
+
+
+def test_interrupted_single_file_export_continues_where_it_stopped(tmp_path):
+    import pytest
+
+    import ai_reader.pipeline as pipeline
+
+    book = _resume_book()
+    s = SynthSettings(voice="narrator")
+    job = ExportJob(book, [0, 1, 2], tmp_path, fmt="wav", single_file=True, melody=False)
+
+    crashing = _engine()
+    real = crashing._synthesize
+
+    def crash_after_ten(*args):
+        if len(crashing.calls) == 10:
+            raise KeyboardInterrupt  # like the PC switching off: nothing is cleaned up by the app's own code
+        return real(*args)
+
+    crashing._synthesize = crash_after_ten
+    with pytest.raises(KeyboardInterrupt):
+        run_export(job, crashing, s, lambda *a: None, lambda m: None, lambda: False)
+    assert not list((tmp_path / "Книга").glob("*.wav"))
+    assert (tmp_path / "Книга" / pipeline.CACHE_DIR).is_dir()
+
+    resumed = _engine()
+    files = run_export(job, resumed, s, lambda *a: None, lambda m: None, lambda: False)
+    fresh = _engine()
+    run_export(ExportJob(book, [0, 1, 2], tmp_path / "fresh", fmt="wav", single_file=True, melody=False),
+               fresh, s, lambda *a: None, lambda m: None, lambda: False)
+
+    assert len(resumed.calls) == len(fresh.calls) - 10  # the ten finished chunks were not synthesized again
+    assert files[0].stat().st_size == next((tmp_path / "fresh" / "Книга").glob("*.wav")).stat().st_size
+    assert not (tmp_path / "Книга" / pipeline.CACHE_DIR).exists()
+
+
+def test_changed_voice_does_not_reuse_saved_speech(tmp_path):
+    book = _resume_book()
+    job = ExportJob(book, [0], tmp_path, fmt="wav", single_file=True, melody=False)
+    first = _engine()
+    first._synthesize = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt) if len(first.calls) else (
+        first.calls.append(a) or np.zeros(2400, np.float32)
+    )
+    try:
+        run_export(job, first, SynthSettings(voice="narrator"), lambda *a: None, lambda m: None, lambda: False)
+    except KeyboardInterrupt:
+        pass
+    other = _engine()
+    run_export(job, other, SynthSettings(voice="m"), lambda *a: None, lambda m: None, lambda: False)
+    fresh = _engine()
+    run_export(ExportJob(book, [0], tmp_path / "x", fmt="wav", single_file=True, melody=False),
+               fresh, SynthSettings(voice="m"), lambda *a: None, lambda m: None, lambda: False)
+    assert len(other.calls) == len(fresh.calls)

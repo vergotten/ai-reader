@@ -51,6 +51,8 @@ def main() -> None:
     window.show()
     if len(sys.argv) > 1:
         window.open_book(sys.argv[1])
+    else:
+        window.open_last_book()
     sys.exit(app.exec())
 
 

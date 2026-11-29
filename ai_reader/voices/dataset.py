@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..gpu_limit import throttle
 from ..paths import download_note
 from .audio_io import load_audio
 from .library import Clip, Voice
@@ -259,7 +260,7 @@ def _load_whisper(device: str):
     model = AutoModelForSpeechSeq2Seq.from_pretrained(ASR_MODEL, dtype=dtype, low_cpu_mem_usage=True).to(device)
     if device == "cuda" and torch.cuda.get_device_properties(0).major < 7:
         model = model.float()
-    return model
+    return throttle(model)
 
 
 def _why_rejected(text: str, duration: float) -> str:

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import queue
 import re
+import shutil
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -158,6 +162,7 @@ def safe_filename(name: str, limit: int = 80) -> str:
 
 
 PARTIAL_SUFFIX = ".part"
+CACHE_DIR = ".ai-reader-progress"  # inside the book folder: speech already synthesized by an unfinished export
 
 
 @dataclass
@@ -172,6 +177,64 @@ class ExportJob:
     chapter_pause: float = 1.5
     melody: bool = True  # the chapter tune before each chapter, so a new chapter is heard at once
     skip_existing: bool = False  # per-chapter export: keep chapter files that are already there
+
+
+class ChapterCache:
+    """The narrated speech of one chapter, saved chunk by chunk as it is synthesized, so an export that was
+    interrupted (crash, power loss, «Отмена») continues where it stopped instead of starting over.
+
+    <n>.pcm holds the chunks' 16-bit samples back to back; <n>.json their lengths and a key of the text and
+    voice settings. The json is replaced atomically after the samples are on disk, so after a power loss the
+    pcm may only have extra bytes at the end, which are cut off. Music, melody and pauses are added when the
+    chapter is assembled, so the cache holds speech only."""
+
+    def __init__(self, folder: Path, n: int, key: str, sample_rate: int) -> None:
+        self.pcm = folder / f"{n:03d}.pcm"
+        self.meta = folder / f"{n:03d}.json"
+        self.key, self.sample_rate = key, sample_rate
+        self.lengths: list[int] = []
+        try:
+            meta = json.loads(self.meta.read_text(encoding="utf-8"))
+            if meta.get("key") == key and meta.get("sample_rate") == sample_rate:
+                self.lengths = [int(x) for x in meta["lengths"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        folder.mkdir(parents=True, exist_ok=True)
+        size = sum(self.lengths) * 2
+        if not self.pcm.is_file() or self.pcm.stat().st_size < size:
+            self.lengths, size = [], 0
+        with open(self.pcm, "ab") as f:
+            f.truncate(size)
+
+    def add(self, audio: np.ndarray | None) -> None:
+        samples = np.zeros(0, np.int16) if audio is None else (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+        with open(self.pcm, "ab") as f:
+            f.write(samples.tobytes())
+            f.flush()
+            os.fsync(f.fileno())
+        self.lengths.append(len(samples))
+        tmp = self.meta.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"key": self.key, "sample_rate": self.sample_rate, "lengths": self.lengths}))
+        tmp.replace(self.meta)
+
+    def chunks(self):
+        """The saved audio of each chunk, float32 (None for a chunk that failed)."""
+        data = np.fromfile(self.pcm, dtype=np.int16)
+        pos = 0
+        for n in self.lengths:
+            yield data[pos : pos + n].astype(np.float32) / 32767 if n else None
+            pos += n
+
+    def remove(self) -> None:
+        self.pcm.unlink(missing_ok=True)
+        self.meta.unlink(missing_ok=True)
+
+
+def _cache_key(engine: TTSEngine, settings: SynthSettings, chunks: list[Chunk]) -> str:
+    """What the synthesized speech depends on; music and pauses are not part of it."""
+    voice_settings = {k: v for k, v in vars(settings).items() if k not in ("dictionary", "music", "music_volume")}
+    payload = json.dumps([engine.id, repr(voice_settings), [(c.text, c.voice) for c in chunks]], ensure_ascii=False)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 def run_export(
@@ -194,10 +257,10 @@ def run_export(
 
     book_dir = job.out_dir / safe_filename(book.title)
     book_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = book_dir / CACHE_DIR
     sr = engine.sample_rate
     files: list[Path] = []
     writer: AudioWriter | None = None
-    marks: list[tuple[str, float]] = []  # chapter markers of a one-file book: (title, start in seconds)
 
     def open_writer(path: Path) -> AudioWriter:
         log(f"Запись: {path.name}")
@@ -211,26 +274,44 @@ def run_export(
         write_tags(final, *tags)
         return final
 
+    def assemble(writer: AudioWriter, n: int, chunks: list[Chunk], cache: ChapterCache) -> None:
+        """Chapter tune, the saved speech with its pauses and the background music, the closing fade."""
+        mixer, moods = make_mixer(sr, settings, chunks, log, seed=n)
+        opening = chapter_opening(sr, job.melody, mixer)
+        if opening is not None:
+            writer.write(opening)
+        for i, (chunk, audio) in enumerate(zip(chunks, cache.chunks(), strict=False)):
+            if audio is None:
+                continue
+            piece = np.concatenate([audio, silence(chunk.pause, sr)])
+            if mixer is not None:
+                mixer.set_mood(moods[i])
+                piece = mixer.mix(piece)
+            writer.write(piece)
+        if mixer is not None:
+            fade = mixer.outro(max(3.0, job.chapter_pause))
+            writer.write(fade)
+            if job.single_file and job.chapter_pause > len(fade) / sr:
+                writer.write(silence(job.chapter_pause - len(fade) / sr, sr))
+        elif job.single_file:
+            writer.write(silence(job.chapter_pause, sr))
+
+    caches: list[ChapterCache] = []
     try:
-        if job.single_file:
-            writer = open_writer(book_dir / f"{safe_filename(book.title)}.{job.fmt}")
         for n, (ch, chunks) in enumerate(plan, 1):
-            if not job.single_file:
-                target = book_dir / f"{n:03d} - {safe_filename(ch.title)}.{job.fmt}"
-                if job.skip_existing and target.is_file() and target.stat().st_size > 0:
-                    log(f"Уже готово, пропуск: {target.name}")
-                    files.append(target)
-                    done += sum(len(c.text) for c in chunks)
-                    progress(done, total, ch.title)
-                    continue
-                writer = open_writer(target)
-            if job.single_file:
-                marks.append((ch.title, writer.duration))
-            mixer, moods = make_mixer(sr, settings, chunks, log, seed=n)
-            opening = chapter_opening(sr, job.melody, mixer)
-            if opening is not None:
-                writer.write(opening)
-            for i, chunk in enumerate(chunks):
+            target = book_dir / f"{n:03d} - {safe_filename(ch.title)}.{job.fmt}"
+            if not job.single_file and job.skip_existing and target.is_file() and target.stat().st_size > 0:
+                log(f"Уже готово, пропуск: {target.name}")
+                files.append(target)
+                done += sum(len(c.text) for c in chunks)
+                progress(done, total, ch.title)
+                continue
+            cache = ChapterCache(cache_dir, n, _cache_key(engine, settings, chunks), sr)
+            if cache.lengths:
+                log(f"Продолжение с места остановки: «{ch.title}», готово {len(cache.lengths)} из {len(chunks)}.")
+            done += sum(len(c.text) for c in chunks[: len(cache.lengths)])
+            progress(done, total, ch.title)
+            for chunk in chunks[len(cache.lengths) :]:
                 if cancelled():
                     raise Cancelled
                 try:
@@ -239,35 +320,40 @@ def run_export(
                     errors += 1
                     log(f"Ошибка синтеза ({e}): «{chunk.text[:80]}»")
                     audio = None
-                if audio is not None:
-                    piece = np.concatenate([audio, silence(chunk.pause, sr)])
-                    if mixer is not None:
-                        mixer.set_mood(moods[i])
-                        piece = mixer.mix(piece)
-                    writer.write(piece)
+                cache.add(audio)
                 done += len(chunk.text)
                 progress(done, total, ch.title)
-            if mixer is not None:
-                fade = mixer.outro(max(3.0, job.chapter_pause))
-                writer.write(fade)
-                if job.single_file and job.chapter_pause > len(fade) / sr:
-                    writer.write(silence(job.chapter_pause - len(fade) / sr, sr))
-            elif job.single_file:
-                writer.write(silence(job.chapter_pause, sr))
-            if not job.single_file:
-                files.append(finish(writer, ch.title, book.author, book.title, n, len(plan)))
-                writer = None
-        if job.single_file and writer is not None:
+            if job.single_file:
+                caches.append(cache)
+                continue
+            writer = open_writer(target)
+            assemble(writer, n, chunks, cache)
+            files.append(finish(writer, ch.title, book.author, book.title, n, len(plan)))
+            writer = None
+            cache.remove()
+
+        if job.single_file:
+            log("Вся книга озвучена, собираю файл…")
+            writer = open_writer(book_dir / f"{safe_filename(book.title)}.{job.fmt}")
+            marks: list[tuple[str, float]] = []  # chapter markers: (title, start in seconds)
+            for n, ((ch, chunks), cache) in enumerate(zip(plan, caches, strict=True), 1):
+                if cancelled():
+                    raise Cancelled
+                marks.append((ch.title, writer.duration))
+                assemble(writer, n, chunks, cache)
             total_seconds = writer.duration
             path = finish(writer, book.title, book.author, book.title)
             writer = None
             if len(marks) > 1 and write_chapters(path, marks, total_seconds):
                 log(f"В файл записаны метки глав: {len(marks)} — в плеере можно переходить по главам.")
             files.append(path)
+        shutil.rmtree(cache_dir, ignore_errors=True)
     except BaseException:
         if writer is not None:
             writer.close()
             writer.path.unlink(missing_ok=True)
+        if cache_dir.is_dir():
+            log("Озвученное сохранено: запустите экспорт снова с теми же настройками — он продолжится с этого места.")
         raise
 
     if errors:

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .loading import MODEL_LOADING
 from .paths import dictionary_path
 
 Log = Callable[[str], None]
@@ -58,7 +59,7 @@ class Stresser:
         return self._accentizer is not None
 
     def load(self, log: Log = lambda _m: None) -> None:
-        with self._lock:
+        with MODEL_LOADING, self._lock:
             if self._accentizer is not None:
                 return
             if not self.available():
