@@ -58,6 +58,8 @@ from ..ambient import music_dir
 from ..audio import BITRATES, FORMATS
 from ..books import FILE_FILTER, Book, load_book
 from ..books.model import Chapter
+from .highlighter import LEGEND as MARKS_LEGEND
+from .highlighter import MarkHighlighter
 from ..installer import PACKAGES, install
 from ..pipeline import (
     Cancelled,
@@ -231,9 +233,15 @@ class MainWindow(QMainWindow):
         )
         self.book_stress_check.toggled.connect(self._on_book_stress_toggled)
         tools.addWidget(self.book_stress_check)
+        self._highlighter = MarkHighlighter(self.editor.document())
         hint = QLabel(
-            "Подсказка: чтение начинается с абзаца под курсором или с выделенного фрагмента. "
-            "Ударение — «+» перед гласной («з+амок»), его понимают оба движка."
+            "Подсказка: чтение начинается с абзаца под курсором или с выделенного фрагмента.<br>" + MARKS_LEGEND
+        )
+        hint.setToolTip(
+            "# — пауза 0,7 с, ## — 1,5 с, #2 — ровно 2 секунды (можно #0.5)\n"
+            "{фраза} — медленнее и чётче\n[фраза] — быстрее (сноски вида [1] не трогаются)\n^фраза^ — громче\n\n"
+            "Метки не произносятся. Лучше всего работают на целой фразе или куске между запятыми:\n"
+            "одно слово внутри фразы нейросеть отдельно не ускоряет, его приходится озвучивать отдельно."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")

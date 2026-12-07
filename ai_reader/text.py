@@ -19,6 +19,8 @@ class Chunk:
     text: str
     pause: float  # seconds of silence after this chunk
     voice: str | None = None  # None: the narrator's voice (dialogue lines may get another one)
+    speed: float = 1.0  # × the reading speed: {slower} and [faster] marks (markup.py)
+    gain: float = 1.0  # ^louder^ marks
 
 
 def _strip(text: str, s: int, e: int) -> tuple[int, int]:

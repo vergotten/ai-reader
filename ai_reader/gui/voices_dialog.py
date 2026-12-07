@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 from .. import gpu_limit
 from ..voices.audio_io import AUDIO_FILTER, collect_audio
 from ..voices.library import Voice, VoiceLibrary
+from ..voices.readiness import GOOD, GREAT, MINIMUM, readiness
 from ..voices.runner import PrepareProcess, TrainProcess, TrainSettings, TrainStatus
 
 MIN_TRAIN_MINUTES = 5
@@ -225,6 +226,19 @@ class VoicesDialog(QDialog):
         self.summary = QLabel("")
         self.summary.setWordWrap(True)
         recv.addWidget(self.summary)
+        # how far the voice is: minutes of recordings on a scale, training status, the speaker's pace
+        self.data_bar = QProgressBar()
+        self.data_bar.setRange(0, int(GREAT * 10))
+        self.data_bar.setTextVisible(True)
+        self.data_bar.setToolTip(
+            "Сколько минут чистой речи есть у голоса.\n"
+            f"от {MINIMUM:.0f} мин — можно дообучать; от {GOOD:.0f} мин — голос стабильнее и реже глотает слова; "
+            f"{GREAT:.0f} мин и больше — лучший результат."
+        )
+        recv.addWidget(self.data_bar)
+        self.readiness_label = QLabel("")
+        self.readiness_label.setWordWrap(True)
+        recv.addWidget(self.readiness_label)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["✓", "Фрагмент", "Сек", "Текст (ударение — «+» перед гласной)"])
@@ -551,13 +565,34 @@ class VoicesDialog(QDialog):
         good = v.total_seconds()
         parts = [f"Фрагментов: {len(v.clips)}, отмечено {len(v.enabled_clips())} — {_fmt_minutes(good)} речи."]
         parts.append(f"Эталон: {Path(v.reference).stem} «{v.reference_text[:80]}»" if v.ref_path else "Эталон не выбран.")
-        if v.is_trained:
-            parts.append(f"Дообучен: {v.trained_updates} шагов на {_fmt_minutes(v.trained_seconds)} речи.")
-        if good < MIN_TRAIN_MINUTES * 60:
-            parts.append(f"Для дообучения добавьте ещё записей (нужно от {MIN_TRAIN_MINUTES} мин).")
         self.summary.setText(" ".join(parts))
+        self._update_readiness()
         self._update_train_estimate()
         self._update_next_step()
+
+    def _update_readiness(self) -> None:
+        v = self.voice
+        self.data_bar.setVisible(v is not None)
+        self.readiness_label.setVisible(v is not None)
+        if v is None:
+            return
+        r = readiness(v)
+        self.data_bar.setValue(min(int(r.minutes * 10), self.data_bar.maximum()))
+        self.data_bar.setFormat(f"Записи: {r.minutes:.1f} из {GREAT:.0f} мин".replace(".", ","))
+        color = {"few": "#c0392b", "minimum": "#e67e22", "good": "#27ae60", "great": "#1e8449"}[r.level]
+        self.data_bar.setStyleSheet(f"QProgressBar::chunk {{ background: {color}; }}")
+        lines = [r.advice]
+        if v.is_trained:
+            trained = f"Дообучен: {v.trained_updates} шагов на {r.trained_minutes:.1f} мин записей.".replace(".", ",", 1)
+            if r.untrained_minutes:
+                trained += (f" После этого добавлено ещё {r.untrained_minutes:.1f} мин — "
+                            "дообучите ещё раз, чтобы они пошли в голос.").replace(".", ",", 1)
+            lines.append(trained)
+        else:
+            lines.append("Ещё не дообучен: сейчас голос звучит как клон по образцу.")
+        if r.pace_note:
+            lines.append(r.pace_note)
+        self.readiness_label.setText("<br>".join(lines))
 
     def _update_next_step(self) -> None:
         """One line on top of the window: where the user is and what to press next."""

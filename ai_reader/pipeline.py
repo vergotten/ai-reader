@@ -26,6 +26,7 @@ from .audio import (
 )
 from .books import Book
 from .dialogue import SPEECH, segment
+from .markup import apply_marks, strip_marks
 from .stress import PronunciationDictionary, stresser, strip_stress
 from .text import Chunk, chunk_text, is_speakable, normalize
 from .tts import TTSEngine
@@ -82,6 +83,7 @@ def _stress_in_pipeline(engine: TTSEngine, s: SynthSettings, voice: str | None =
 
 def prepare_text(engine: TTSEngine, text: str, s: SynthSettings, voice: str | None = None) -> str:
     """Book text -> what the engine is given: user dictionary, numbers as words, Latin words, stress marks."""
+    text = strip_marks(text)
     if s.dictionary is not None:
         text = s.dictionary.apply(text)
     text = normalize(text, s.language, s.expand_numbers)
@@ -93,6 +95,11 @@ def prepare_text(engine: TTSEngine, text: str, s: SynthSettings, voice: str | No
 
 
 def make_chunks(engine: TTSEngine, text: str, s: SynthSettings, start: int = 0, end: int | None = None) -> list[Chunk]:
+    """Pieces to synthesize, with the reading marks (pauses, {slower}, [faster], ^louder^) applied."""
+    return apply_marks(text, _plain_chunks(engine, text, s, start, end))
+
+
+def _plain_chunks(engine: TTSEngine, text: str, s: SynthSettings, start: int, end: int | None) -> list[Chunk]:
     # leave headroom: number expansion and Latin transliteration make text longer
     max_chars = max(60, int(engine.max_chars * 0.85))
     min_chars = engine.min_chunk_chars
@@ -124,9 +131,15 @@ def synth_chunk(engine: TTSEngine, chunk: Chunk, s: SynthSettings) -> np.ndarray
     if s.dialogue_voices:
         # several voices: make sure this one's model is the active one (a no-op when it already is)
         engine.prepare(voice, lambda _m: None)
-    audio = engine.synthesize(text, voice, s.speed, s.language, s.speaker_wav, s.speaker_text, s.style)
+    audio = engine.synthesize(text, voice, s.speed * chunk.speed, s.language, s.speaker_wav, s.speaker_text, s.style)
     if s.trim:
         audio = trim_silence(audio, engine.sample_rate)
+    if chunk.gain != 1.0 and audio.size:
+        audio = audio * chunk.gain
+        peak = float(np.abs(audio).max())
+        if peak > 0.95:  # louder, but never clipped
+            audio = audio * (0.95 / peak)
+        audio = audio.astype(np.float32)
     return audio if audio.size else None
 
 
@@ -233,7 +246,9 @@ class ChapterCache:
 def _cache_key(engine: TTSEngine, settings: SynthSettings, chunks: list[Chunk]) -> str:
     """What the synthesized speech depends on; music and pauses are not part of it."""
     voice_settings = {k: v for k, v in vars(settings).items() if k not in ("dictionary", "music", "music_volume")}
-    payload = json.dumps([engine.id, repr(voice_settings), [(c.text, c.voice) for c in chunks]], ensure_ascii=False)
+    payload = json.dumps([engine.id, repr(voice_settings), [(c.text, c.voice) if (c.speed, c.gain) == (1.0, 1.0) else (c.text, c.voice, c.speed, c.gain)
+                                                 for c in chunks]],  # unmarked: the same key as before marks
+                         ensure_ascii=False)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 

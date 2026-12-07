@@ -112,6 +112,26 @@ def test_single_file_export_with_chapter_marks(tmp_path):
     assert any(line.startswith("Настроение текста") for line in logs)
 
 
+def test_music_switched_off_after_an_interrupted_export_is_not_mixed_in(tmp_path, monkeypatch):
+    import ai_reader.pipeline as pipeline
+
+    book = _resume_book()
+    job = ExportJob(book, [0], tmp_path, fmt="wav", single_file=True, melody=False)
+    first = _engine()
+    real = first._synthesize
+    first._synthesize = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt) if len(first.calls) == 3 else real(*a)
+    try:
+        run_export(job, first, SynthSettings(voice="m", music=True), lambda *a: None, lambda m: None, lambda: False)
+    except KeyboardInterrupt:
+        pass
+
+    def no_music(*_a, **_k):
+        raise AssertionError("background music was mixed in although it is switched off")
+
+    monkeypatch.setattr(pipeline, "AmbientMixer", no_music)
+    run_export(job, _engine(), SynthSettings(voice="m", music=False), lambda *a: None, lambda m: None, lambda: False)
+
+
 def _resume_book():
     paragraphs = [f"Абзац номер {i}. Здесь идёт обычный текст главы." for i in range(1, 7)]
     return Book(title="Книга", chapters=[Chapter(f"Глава {n}", "\n\n".join(paragraphs)) for n in (1, 2, 3)])

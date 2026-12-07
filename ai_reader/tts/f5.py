@@ -256,6 +256,14 @@ class F5Engine(TTSEngine):
         # same budget as f5_tts.infer_process: keep reference + generated audio within ~25 s
         max_bytes = int(len(ref_text.encode("utf-8")) / ref_seconds * max(25 - ref_seconds, 5) * speed)
         batches = self._infer.chunk_text(gen_text, max_chars=max_bytes)
+        # F5 sizes the speech by UTF-8 bytes, which leaves short phrases far too little time: «А сейчас тупо
+        # скучаем.» came out at 11 syllables a second, its words swallowed. Size it by syllables instead, at the
+        # pace of the reference speaker (pauses included) and the chosen speed.
+        fix_duration = None
+        if len(batches) == 1:
+            seconds = speech_seconds(gen_text, ref_text, ref_seconds, speed)
+            if seconds is not None:
+                fix_duration = ref_seconds + seconds
         wave, _sr, _spec = next(
             self._infer.infer_batch_process(
                 (ref_audio, SAMPLE_RATE),
@@ -266,12 +274,25 @@ class F5Engine(TTSEngine):
                 progress=None,
                 nfe_step=style.quality,
                 speed=speed,
+                fix_duration=fix_duration,
                 device=self.device,
             )
         )
         if wave is None:
             return np.zeros(0, dtype=np.float32)
         return np.asarray(wave, dtype=np.float32)
+
+
+_VOWELS = re.compile("[аеёиоуыэюяaeiouy]", re.IGNORECASE)
+
+
+def speech_seconds(text: str, ref_text: str, ref_seconds: float, speed: float) -> float | None:
+    """How long `text` takes at the reference speaker's pace: one vowel is one syllable in Russian.
+    None when there is nothing to count (the caller then keeps F5's own estimate)."""
+    syllables, ref_syllables = len(_VOWELS.findall(text)), len(_VOWELS.findall(ref_text))
+    if not syllables or ref_syllables < 5:
+        return None
+    return syllables * (ref_seconds / ref_syllables) / max(speed, 0.3)
 
 
 def _frame_db(audio: np.ndarray, frame: int) -> np.ndarray:
